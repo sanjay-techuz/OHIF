@@ -51,10 +51,18 @@ export interface ReportModalProps {
   onClose: () => void;
   /** Stored report HTML. */
   initialValue?: string;
-  /** When provided (editable actors only), called with the HTML to persist. */
-  onSave?: (html: string) => void;
+  /** When provided (editable actors only), called with the HTML + the blob paths the user removed. */
+  onSave?: (html: string, removedImagePaths: string[]) => void;
   readOnly?: boolean;
+  /** When provided, image support is enabled in the editor (upload one file → blob path + URL). */
+  onImageUpload?: (file: File) => Promise<{ url: string; path: string }>;
+  /** Called with a blob path the instant the user removes an image, to delete it from storage now. */
+  onImageDelete?: (path: string) => void | Promise<void>;
   title?: string;
+  /** Editor placeholder (edit mode). Defaults to the report wording. */
+  placeholder?: string;
+  /** Read-only empty-state message. Defaults to the report wording. */
+  emptyText?: string;
 }
 
 /** True when the HTML has no visible text (Quill emits "<p><br></p>" for an empty editor). */
@@ -73,14 +81,21 @@ const ReportModal: React.FC<ReportModalProps> = ({
   onSave,
   readOnly = false,
   title = 'Report',
+  placeholder = 'Write the report...',
+  emptyText = 'No report available.',
+  onImageUpload,
+  onImageDelete,
 }) => {
   const [value, setValue] = useState(initialValue);
   const [error, setError] = useState('');
+  // Blob paths the user removed via an image's hover × this session — deleted on Save, not before.
+  const [removedPaths, setRemovedPaths] = useState<string[]>([]);
 
   useEffect(() => {
     if (open) {
       setValue(initialValue);
       setError('');
+      setRemovedPaths([]);
     }
   }, [open, initialValue]);
 
@@ -89,7 +104,7 @@ const ReportModal: React.FC<ReportModalProps> = ({
       setError(`Maximum ${MAX_CHARS} characters allowed`);
       return;
     }
-    onSave?.(isEmptyHtml(value) ? '' : value);
+    onSave?.(isEmptyHtml(value) ? '' : value, removedPaths);
     onClose();
   };
 
@@ -111,11 +126,12 @@ const ReportModal: React.FC<ReportModalProps> = ({
           >
             <style>{`
               .report-readonly .ql-editor { min-height: 200px; color: #FFFFFF; font-family: inherit; }
+              .report-readonly .ql-editor img { display: inline-block; vertical-align: top; margin: 4px 8px 4px 0; max-width: 100%; height: auto; }
               .report-readonly .ql-editor a { color: #FF2768; }
               .report-readonly .ql-editor blockquote { border-left: 4px solid #4F4F4F; }
             `}</style>
             {isEmptyHtml(value) ? (
-              <div className="px-4 py-6 text-white/40">No report available.</div>
+              <div className="px-4 py-6 text-white/40">{emptyText}</div>
             ) : (
               <div className="ql-editor" dangerouslySetInnerHTML={{ __html: value }} />
             )}
@@ -128,7 +144,10 @@ const ReportModal: React.FC<ReportModalProps> = ({
                 setValue(html);
                 setError('');
               }}
-              placeholder="Write the report..."
+              onImageUpload={onImageUpload}
+              onImageDelete={onImageDelete}
+              onImageRemoved={path => setRemovedPaths(prev => (prev.includes(path) ? prev : [...prev, path]))}
+              placeholder={placeholder}
               minHeight={320}
               // Cap the body height so only the text scrolls and the toolbar stays visible.
               maxHeight={typeof window !== 'undefined' ? Math.max(320, Math.round(window.innerHeight * 0.55)) : 480}
