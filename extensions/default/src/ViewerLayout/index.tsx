@@ -394,9 +394,51 @@ function ViewerLayout({
     const beginViewportWatch = () => {
       if (watchStarted) return;
       watchStarted = true;
-      const numPanes =
+      // [LOADER-PANE-COUNT] Wait only on panes that ACTUALLY matched a display
+      // set, not on every pane the stage declares.
+      //
+      // A declared-but-unmatched pane (e.g. an MR study with no MIP RL / MIP SI,
+      // or a stage whose series is absent) never gets image data, so it never
+      // fires IMAGE_RENDERED with non-zero dimensions and can never join
+      // renderedElements. Counting declared panes therefore made tryFinish()
+      // unsatisfiable on any incomplete study, and the loader sat there until the
+      // HARD_TIMEOUT_MS ceiling (+ MR_ORIENT_SETTLE_MS for MR) ~= 31s, even though
+      // the matched panes had already painted underneath it.
+      //
+      // Source = hangingProtocolService.getMatchDetails(), NOT the viewport grid.
+      // _updateViewports() rebuilds viewportMatchDetails BEFORE PROTOCOL_CHANGED
+      // is broadcast (HangingProtocolService), so it already describes the NEW
+      // stage when this runs. The grid, by contrast, is filled by a separate
+      // PROTOCOL_CHANGED subscriber through the React useReducer, which has not
+      // flushed yet in this same tick — reading it here would return the PREVIOUS
+      // stage's panes and could release the loader early.
+      //
+      // The matched test mirrors the service's own _matchAllViewports: an
+      // unmatched entry keeps its displaySetsInfo but WITHOUT a
+      // displaySetInstanceUID, and is still present in the map, so matched can
+      // never exceed declaredPanes.
+      const declaredPanes =
         hangingProtocolService.protocol?.stages?.[hangingProtocolService.stageIndex]?.viewports
           ?.length ?? 1;
+
+      let matchedPanes = 0;
+      try {
+        const matchDetails = hangingProtocolService.getMatchDetails?.()?.viewportMatchDetails;
+        if (matchDetails) {
+          matchedPanes = Array.from(matchDetails.values()).filter(
+            (vp: any) => vp?.displaySetsInfo?.[0]?.displaySetInstanceUID
+          ).length;
+        }
+      } catch {
+        /* non-fatal — fall back to the declared count below */
+      }
+
+      // Fall back to the declared count when match details are unavailable or
+      // report nothing matched: that keeps the pre-existing behaviour (wait, then
+      // release on the hard ceiling) rather than acting on a state we can't
+      // interpret. Clamped to [1, declaredPanes] so a bad count can never release
+      // the loader early.
+      const numPanes = Math.min(Math.max(matchedPanes || declaredPanes, 1), declaredPanes);
 
       const tryFinish = () => {
         if (renderedElements.size >= numPanes) finish();
