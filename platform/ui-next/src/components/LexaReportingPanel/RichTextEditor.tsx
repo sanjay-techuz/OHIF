@@ -27,7 +27,29 @@ interface Props {
   maxHeight?: number;
   /** Quill toolbar config. Defaults to TOOLBAR (callers like the Report pass a richer one). */
   toolbar?: any[];
+  /**
+   * When provided, image support is enabled: an image toolbar button, paste/drop upload, and a
+   * hover "remove" (×) button on each image. The callback uploads one file and returns the stored
+   * blob path + a URL to embed. Without it, the editor has no image support (unchanged for the 15+
+   * other usages).
+   */
+  onImageUpload?: (file: File) => Promise<{ url: string; path: string }>;
+  /** Called with the blob path when the user removes an image via its hover × (collect for save). */
+  onImageRemoved?: (path: string) => void;
+  /**
+   * Called with the blob path the instant the user removes an image via its hover ×, so the caller can
+   * delete the blob from storage immediately — whether or not the report/note is ever saved.
+   */
+  onImageDelete?: (path: string) => void | Promise<void>;
 }
+
+// Pull our blob path out of an <img src> (bare path or a presigned URL that contains it).
+const RICH_IMAGE_PREFIX = 'reports-images';
+const extractOwnImagePath = (src: string | null | undefined): string | null => {
+  if (!src) return null;
+  const m = src.match(new RegExp(`${RICH_IMAGE_PREFIX}/[^?#"'\\s]+`));
+  return m ? m[0] : null;
+};
 
 const TOOLBAR = [
   [{ header: [1, 2, 3, false] }],
@@ -96,9 +118,27 @@ const hexToHsv = (hex: string): { h: number; s: number; v: number } | null => {
   return { h, s: max === 0 ? 0 : d / max, v: max };
 };
 
-const RichTextEditor: React.FC<Props> = ({ value, onChange, placeholder, minHeight = 280, maxHeight, toolbar }) => {
+const RichTextEditor: React.FC<Props> = ({
+  value,
+  onChange,
+  placeholder,
+  minHeight = 280,
+  maxHeight,
+  toolbar,
+  onImageUpload,
+  onImageRemoved,
+  onImageDelete,
+}) => {
   const quillRef = useRef<ReactQuill>(null);
   const wrapperRef = useRef<HTMLDivElement>(null);
+  // Keep the latest upload/remove callbacks in refs so the Quill handlers/listeners (registered once)
+  // always call the current ones without re-registering.
+  const uploadRef = useRef(onImageUpload);
+  uploadRef.current = onImageUpload;
+  const removedRef = useRef(onImageRemoved);
+  removedRef.current = onImageRemoved;
+  const deleteRef = useRef(onImageDelete);
+  deleteRef.current = onImageDelete;
   // Last real text selection in the editor. Opening a color input blurs the editor, so we remember
   // the selection as it changes and restore it before applying a custom color.
   const lastRangeRef = useRef<{ index: number; length: number } | null>(null);
@@ -306,7 +346,373 @@ const RichTextEditor: React.FC<Props> = ({ value, onChange, placeholder, minHeig
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [injectTick]);
 
-  const modules = useMemo(() => ({ toolbar: toolbar ?? TOOLBAR }), [toolbar]);
+  // Upload one image file and insert it at the cursor as an <img src="<presigned url>">.
+  const uploadAndInsert = async (file: File) => {
+    const upload = uploadRef.current;
+    const editor = quillRef.current?.getEditor();
+    if (!upload || !editor || !file) {
+      return;
+    }
+    try {
+      const { url } = await upload(file);
+      const range = editor.getSelection(true);
+      const index = range ? range.index : editor.getLength();
+      editor.insertEmbed(index, 'image', url, 'user');
+      editor.setSelection(index + 1, 0);
+    } catch (e) {
+      // The caller (ViewerLayout) surfaces upload errors; keep the editor usable.
+      // eslint-disable-next-line no-console
+      console.error('Rich-text image upload failed:', e);
+    }
+  };
+  const uploadAndInsertRef = useRef(uploadAndInsert);
+  uploadAndInsertRef.current = uploadAndInsert;
+
+  const modules = useMemo(() => {
+    const container = toolbar ?? TOOLBAR;
+    if (!onImageUpload) {
+      return { toolbar: container };
+    }
+    const hasImage = container.some(g => Array.isArray(g) && g.includes('image'));
+    const withImage = hasImage ? container : [...container, ['image']];
+    return {
+      toolbar: {
+        container: withImage,
+        handlers: {
+          // Replace Quill's default (base64) image handler with an upload-then-embed flow.
+          image() {
+            const input = document.createElement('input');
+            input.setAttribute('type', 'file');
+            input.setAttribute('accept', 'image/png,image/jpeg,image/jpg,image/webp,image/gif');
+            input.onchange = () => {
+              const file = input.files && input.files[0];
+              if (file) {
+                void uploadAndInsertRef.current(file);
+              }
+            };
+            input.click();
+          },
+        },
+      },
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [toolbar, !!onImageUpload]);
+
+  // Paste / drop image FILES → upload (never inline base64); and drag an existing image WITHIN the
+  // editor to reposition it. Images flow inline, so several can sit on one row and be reordered.
+  useEffect(() => {
+    if (!onImageUpload) {
+      return;
+    }
+    const editor = quillRef.current?.getEditor();
+    const root = editor?.root as HTMLElement | undefined;
+    if (!editor || !root) {
+      return;
+    }
+    // The image being dragged within the editor (reposition), or null while a file is being dragged in.
+    let dragNode: HTMLImageElement | null = null;
+
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) {
+        return;
+      }
+      for (const it of Array.from(items)) {
+        if (it.type && it.type.startsWith('image/')) {
+          const file = it.getAsFile();
+          if (file) {
+            e.preventDefault();
+            void uploadAndInsertRef.current(file);
+            return;
+          }
+        }
+      }
+    };
+
+    const onDragStart = (e: DragEvent) => {
+      const t = e.target as HTMLElement;
+      if (t && t.tagName === 'IMG' && root.contains(t)) {
+        dragNode = t as HTMLImageElement;
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = 'move';
+          // Firefox only starts a drag when some data is set.
+          try {
+            e.dataTransfer.setData('text/plain', '');
+          } catch {
+            /* no-op */
+          }
+        }
+      } else {
+        dragNode = null;
+      }
+    };
+    const onDragEnd = () => {
+      dragNode = null;
+    };
+    const onDragOver = (e: DragEvent) => {
+      const hasFiles = Array.from(e.dataTransfer?.types || []).includes('Files');
+      if (dragNode || hasFiles) {
+        e.preventDefault(); // allow the drop (internal move or external file)
+        if (e.dataTransfer) {
+          e.dataTransfer.dropEffect = dragNode ? 'move' : 'copy';
+        }
+      }
+    };
+
+    // The Quill index at a screen point (falls back to the document end).
+    const indexFromPoint = (x: number, y: number): number => {
+      const doc = document as unknown as {
+        caretRangeFromPoint?: (x: number, y: number) => Range | null;
+        caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+      };
+      let range: Range | null = null;
+      if (doc.caretRangeFromPoint) {
+        range = doc.caretRangeFromPoint(x, y);
+      } else if (doc.caretPositionFromPoint) {
+        const pos = doc.caretPositionFromPoint(x, y);
+        if (pos) {
+          range = document.createRange();
+          range.setStart(pos.offsetNode, pos.offset);
+          range.collapse(true);
+        }
+      }
+      if (range && root.contains(range.startContainer)) {
+        const sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        const r = editor.getSelection();
+        if (r) {
+          return r.index;
+        }
+      }
+      return editor.getLength();
+    };
+
+    const onDrop = (e: DragEvent) => {
+      const files = e.dataTransfer?.files;
+      if (files && files.length) {
+        const imgs = Array.from(files).filter(f => f.type.startsWith('image/'));
+        if (imgs.length) {
+          e.preventDefault();
+          imgs.forEach(f => void uploadAndInsertRef.current(f));
+        }
+        dragNode = null;
+        return;
+      }
+      // No files → reposition the image being dragged, if any.
+      const node = dragNode;
+      dragNode = null;
+      if (!node) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        const Q = (ReactQuill as unknown as { Quill: any }).Quill;
+        const srcBlot = Q?.find(node);
+        if (!srcBlot) {
+          return;
+        }
+        const srcIndex = editor.getIndex(srcBlot);
+        const src = node.getAttribute('src');
+        const width = node.getAttribute('width');
+        if (!src) {
+          return;
+        }
+        const target = indexFromPoint(e.clientX, e.clientY);
+        editor.deleteText(srcIndex, 1, 'user');
+        let insertAt = target > srcIndex ? target - 1 : target;
+        insertAt = Math.max(0, Math.min(insertAt, editor.getLength()));
+        editor.insertEmbed(insertAt, 'image', src, 'user');
+        if (width) {
+          editor.formatText(insertAt, 1, 'width', width, 'user');
+        }
+        editor.setSelection(insertAt + 1, 0);
+      } catch {
+        /* no-op */
+      }
+    };
+
+    root.addEventListener('paste', onPaste, true);
+    root.addEventListener('dragstart', onDragStart, true);
+    root.addEventListener('dragend', onDragEnd, true);
+    root.addEventListener('dragover', onDragOver, true);
+    root.addEventListener('drop', onDrop, true);
+    return () => {
+      root.removeEventListener('paste', onPaste, true);
+      root.removeEventListener('dragstart', onDragStart, true);
+      root.removeEventListener('dragend', onDragEnd, true);
+      root.removeEventListener('dragover', onDragOver, true);
+      root.removeEventListener('drop', onDrop, true);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [injectTick, !!onImageUpload]);
+
+  // Per-image controls shown on hover: a "remove" (×) button at the top-right and a drag handle at the
+  // bottom-right to resize the image's width (aspect ratio kept). Clicking × removes the image from the
+  // editor, reports its path for Save, AND deletes the blob immediately (onImageDelete). Resizing sets
+  // the <img width> attribute via Quill so it persists in the saved HTML. Text edits never trigger this.
+  useEffect(() => {
+    if (!onImageUpload) {
+      return;
+    }
+    const root = wrapperRef.current;
+    const editor = quillRef.current?.getEditor();
+    if (!root || !editor) {
+      return;
+    }
+    const editorRoot = editor.root as HTMLElement;
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'rte-img-remove';
+    btn.setAttribute('title', 'Remove image');
+    btn.textContent = '×';
+    btn.style.display = 'none';
+    root.appendChild(btn);
+
+    const grip = document.createElement('div');
+    grip.className = 'rte-img-resize';
+    grip.setAttribute('title', 'Drag to resize');
+    grip.style.display = 'none';
+    root.appendChild(grip);
+
+    let currentImg: HTMLImageElement | null = null;
+    let hideTimer: ReturnType<typeof setTimeout> | null = null;
+    let resizing = false;
+
+    const place = (img: HTMLImageElement) => {
+      const ir = img.getBoundingClientRect();
+      const rr = root.getBoundingClientRect();
+      btn.style.display = 'flex';
+      btn.style.top = `${ir.top - rr.top + 6}px`;
+      btn.style.left = `${ir.left - rr.left + ir.width - 28}px`;
+      grip.style.display = 'block';
+      grip.style.top = `${ir.top - rr.top + ir.height - 16}px`;
+      grip.style.left = `${ir.left - rr.left + ir.width - 16}px`;
+    };
+    const hideControls = () => {
+      btn.style.display = 'none';
+      grip.style.display = 'none';
+      currentImg = null;
+    };
+    const clearHide = () => {
+      if (hideTimer) {
+        clearTimeout(hideTimer);
+        hideTimer = null;
+      }
+    };
+    const scheduleHide = () => {
+      if (resizing) {
+        return;
+      }
+      hideTimer = setTimeout(hideControls, 300);
+    };
+    const onOver = (e: Event) => {
+      const t = e.target as HTMLElement;
+      if (t && t.tagName === 'IMG' && editorRoot.contains(t)) {
+        currentImg = t as HTMLImageElement;
+        clearHide();
+        place(currentImg);
+      }
+    };
+    const onClick = (e: MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!currentImg) {
+        return;
+      }
+      const path = extractOwnImagePath(currentImg.getAttribute('src'));
+      try {
+        const Q = (ReactQuill as unknown as { Quill: any }).Quill;
+        const blot = Q?.find(currentImg);
+        if (blot) {
+          editor.deleteText(editor.getIndex(blot), 1, 'user');
+        }
+      } catch {
+        /* no-op */
+      }
+      if (path) {
+        // Report for the Save-time reconcile AND delete the blob now (with or without save).
+        removedRef.current?.(path);
+        void Promise.resolve(deleteRef.current?.(path)).catch(() => {
+          /* best-effort; the Save-time reconcile is the backstop */
+        });
+      }
+      hideControls();
+    };
+
+    // Resize by dragging the bottom-right handle. Live feedback mutates the width attribute directly;
+    // on release we commit it through Quill (formatText on the image blot) so it lands in the delta/HTML.
+    const onGripDown = (e: MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!currentImg) {
+        return;
+      }
+      const img = currentImg;
+      resizing = true;
+      clearHide();
+      const startX = e.clientX;
+      const startWidth = img.getBoundingClientRect().width;
+      const maxWidth = Math.max(60, editorRoot.clientWidth - 24);
+      const onMove = (ev: MouseEvent) => {
+        const next = Math.round(Math.min(maxWidth, Math.max(40, startWidth + (ev.clientX - startX))));
+        img.setAttribute('width', String(next));
+        img.style.width = `${next}px`;
+        place(img);
+      };
+      const onUp = () => {
+        document.removeEventListener('mousemove', onMove);
+        document.removeEventListener('mouseup', onUp);
+        resizing = false;
+        const finalWidth = Math.round(img.getBoundingClientRect().width);
+        img.style.width = '';
+        try {
+          const Q = (ReactQuill as unknown as { Quill: any }).Quill;
+          const blot = Q?.find(img);
+          if (blot) {
+            editor.formatText(editor.getIndex(blot), 1, 'width', String(finalWidth), 'user');
+          }
+        } catch {
+          /* no-op — the width attribute is already set on the DOM node */
+        }
+        place(img);
+        scheduleHide();
+      };
+      document.addEventListener('mousemove', onMove);
+      document.addEventListener('mouseup', onUp);
+    };
+
+    const container = root.querySelector('.ql-container');
+    const onScroll = () => {
+      if (currentImg) {
+        place(currentImg);
+      }
+    };
+
+    editorRoot.addEventListener('mouseover', onOver);
+    editorRoot.addEventListener('mouseleave', scheduleHide);
+    btn.addEventListener('mouseenter', clearHide);
+    btn.addEventListener('mouseleave', scheduleHide);
+    btn.addEventListener('click', onClick);
+    grip.addEventListener('mouseenter', clearHide);
+    grip.addEventListener('mouseleave', scheduleHide);
+    grip.addEventListener('mousedown', onGripDown);
+    container?.addEventListener('scroll', onScroll);
+
+    return () => {
+      editorRoot.removeEventListener('mouseover', onOver);
+      editorRoot.removeEventListener('mouseleave', scheduleHide);
+      container?.removeEventListener('scroll', onScroll);
+      clearHide();
+      btn.remove();
+      grip.remove();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [injectTick, !!onImageUpload]);
 
   return (
     <div
@@ -486,6 +892,48 @@ const RichTextEditor: React.FC<Props> = ({ value, onChange, placeholder, minHeig
                     cursor: pointer;
                 }
                 .lexa-rte .ql-snow .rte-apply:hover { background: hsl(var(--highlight) / 0.9); }
+                /* Embedded images: inline so several sit on one row, spaced apart, draggable to reorder,
+                   and never wider than the editor. */
+                .lexa-rte .ql-editor img {
+                    display: inline-block;
+                    vertical-align: top;
+                    margin: 4px 8px 4px 0;
+                    max-width: 100%;
+                    height: auto;
+                    cursor: move;
+                }
+                /* Hover "remove image" (×) button, positioned over the hovered image. */
+                .lexa-rte { position: relative; }
+                .lexa-rte .rte-img-remove {
+                    position: absolute;
+                    z-index: 5;
+                    width: 22px;
+                    height: 22px;
+                    align-items: center;
+                    justify-content: center;
+                    padding: 0;
+                    border: none;
+                    border-radius: 50%;
+                    background: #FF2768;
+                    color: #FFFFFF;
+                    font-size: 16px;
+                    line-height: 1;
+                    cursor: pointer;
+                    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.6);
+                }
+                .lexa-rte .rte-img-remove:hover { background: #D11E52; }
+                /* Bottom-right drag handle to resize the hovered image. */
+                .lexa-rte .rte-img-resize {
+                    position: absolute;
+                    z-index: 5;
+                    width: 14px;
+                    height: 14px;
+                    border: 2px solid #FF2768;
+                    border-radius: 3px;
+                    background: #FFFFFF;
+                    cursor: nwse-resize;
+                    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.6);
+                }
             `}</style>
       <ReactQuill
         ref={quillRef}
