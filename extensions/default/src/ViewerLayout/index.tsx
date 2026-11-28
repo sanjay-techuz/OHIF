@@ -147,7 +147,7 @@ function ViewerLayout({
   const [showCaseHistoryModal, setShowCaseHistoryModal] = useState(false);
   const [showOverlayFieldsModal, setShowOverlayFieldsModal] = useState(false);
   const [caseHistoryText, setCaseHistoryText] = useState('');
-  // Case Notes (screening): a per-case free-text note. Admin + master faculty edit the master note;
+  // Case Notes (all cases — screening + diagnostic): a per-case rich-text note. Admin + master faculty edit the master note;
   // a non-master faculty edits their case-set note; students view it read-only.
   const [showCaseNotesModal, setShowCaseNotesModal] = useState(false);
   const [caseNotesText, setCaseNotesText] = useState('');
@@ -394,9 +394,51 @@ function ViewerLayout({
     const beginViewportWatch = () => {
       if (watchStarted) return;
       watchStarted = true;
-      const numPanes =
+      // [LOADER-PANE-COUNT] Wait only on panes that ACTUALLY matched a display
+      // set, not on every pane the stage declares.
+      //
+      // A declared-but-unmatched pane (e.g. an MR study with no MIP RL / MIP SI,
+      // or a stage whose series is absent) never gets image data, so it never
+      // fires IMAGE_RENDERED with non-zero dimensions and can never join
+      // renderedElements. Counting declared panes therefore made tryFinish()
+      // unsatisfiable on any incomplete study, and the loader sat there until the
+      // HARD_TIMEOUT_MS ceiling (+ MR_ORIENT_SETTLE_MS for MR) ~= 31s, even though
+      // the matched panes had already painted underneath it.
+      //
+      // Source = hangingProtocolService.getMatchDetails(), NOT the viewport grid.
+      // _updateViewports() rebuilds viewportMatchDetails BEFORE PROTOCOL_CHANGED
+      // is broadcast (HangingProtocolService), so it already describes the NEW
+      // stage when this runs. The grid, by contrast, is filled by a separate
+      // PROTOCOL_CHANGED subscriber through the React useReducer, which has not
+      // flushed yet in this same tick — reading it here would return the PREVIOUS
+      // stage's panes and could release the loader early.
+      //
+      // The matched test mirrors the service's own _matchAllViewports: an
+      // unmatched entry keeps its displaySetsInfo but WITHOUT a
+      // displaySetInstanceUID, and is still present in the map, so matched can
+      // never exceed declaredPanes.
+      const declaredPanes =
         hangingProtocolService.protocol?.stages?.[hangingProtocolService.stageIndex]?.viewports
           ?.length ?? 1;
+
+      let matchedPanes = 0;
+      try {
+        const matchDetails = hangingProtocolService.getMatchDetails?.()?.viewportMatchDetails;
+        if (matchDetails) {
+          matchedPanes = Array.from(matchDetails.values()).filter(
+            (vp: any) => vp?.displaySetsInfo?.[0]?.displaySetInstanceUID
+          ).length;
+        }
+      } catch {
+        /* non-fatal — fall back to the declared count below */
+      }
+
+      // Fall back to the declared count when match details are unavailable or
+      // report nothing matched: that keeps the pre-existing behaviour (wait, then
+      // release on the hard ceiling) rather than acting on a state we can't
+      // interpret. Clamped to [1, declaredPanes] so a bad count can never release
+      // the loader early.
+      const numPanes = Math.min(Math.max(matchedPanes || declaredPanes, 1), declaredPanes);
 
       const tryFinish = () => {
         if (renderedElements.size >= numPanes) finish();
@@ -1479,7 +1521,7 @@ function ViewerLayout({
     }
   }, [courseId, moduleId, caseId, userType, isFellowship, programId, caseSetId]);
 
-  // Case Notes (screening) — load the scope-resolved note. Faculty/admin edit it; students read it.
+  // Case Notes (all cases) — load the scope-resolved note. Faculty/admin edit it; students read it.
   // Student + isPreview resolve the note by their (course/fellowship → case set) scope; a faculty uses
   // the faculty endpoint (case-set note with master fallback) or the admin endpoint for the master note.
   const fetchCaseNote = async () => {
@@ -1548,12 +1590,12 @@ function ViewerLayout({
   // admin-launched flow and /user/faculty for the master faculty in the workspace.
   const canEditReport = !isPreview && reportCanEdit;
 
-  const handleSaveReport = async (html: string) => {
+  const handleSaveReport = async (html: string, removedImagePaths: string[] = []) => {
     try {
       const result = await apiCall(() =>
         isUserFacultyAnswer
-          ? apiService.post(`/user/faculty/cases/${caseId}/report`, { report: html })
-          : apiService.patch(`/admin/cases/${caseId}/report`, { report: html })
+          ? apiService.post(`/user/faculty/cases/${caseId}/report`, { report: html, removed_image_paths: removedImagePaths })
+          : apiService.patch(`/admin/cases/${caseId}/report`, { report: html, removed_image_paths: removedImagePaths })
       );
       if (result.success) {
         setReportHtml(html);
@@ -1562,6 +1604,45 @@ function ViewerLayout({
       console.error('Error saving case report:', error);
     }
   };
+
+  /**
+   * Upload one image for the rich-text report/note editor. Routes to the faculty or admin endpoint
+   * (multipart), passing the target ('report' | 'note') and the current case set for case-set notes.
+   * Returns { url, path } for the editor to embed (url = presigned, path = stored blob path).
+   */
+  const uploadRichTextImage =
+    (target: 'report' | 'note') =>
+    async (file: File): Promise<{ url: string; path: string }> => {
+      const form = new FormData();
+      form.append('image', file);
+      form.append('target_type', target);
+      if (target === 'note' && isUserFacultyAnswer && caseSetId) {
+        form.append('case_set_id', String(caseSetId));
+      }
+      const base = isUserFacultyAnswer ? `/user/faculty/cases/${caseId}/rich-text-image` : `/admin/cases/${caseId}/rich-text-image`;
+      const result = await apiCall(() => apiService.upload(base, form));
+      if (!result.success || !result.data?.data?.url) {
+        throw new Error(result?.data?.message || 'Image upload failed');
+      }
+      return { url: result.data.data.url, path: result.data.data.path };
+    };
+
+  /**
+   * Delete one report/note image from Azure the instant the user removes it via the editor's hover ×,
+   * with or without saving. Best-effort: the Save-time reconcile is the backstop if this fails.
+   */
+  const deleteRichTextImage =
+    (target: 'report' | 'note') =>
+    async (path: string): Promise<void> => {
+      const body: Record<string, unknown> = { path, target_type: target };
+      if (target === 'note' && isUserFacultyAnswer && caseSetId) {
+        body.case_set_id = caseSetId;
+      }
+      const base = isUserFacultyAnswer
+        ? `/user/faculty/cases/${caseId}/rich-text-image/remove`
+        : `/admin/cases/${caseId}/rich-text-image/remove`;
+      await apiCall(() => apiService.post(base, body));
+    };
 
   const viewportComponents = viewports.map(getViewportComponentData);
 
@@ -2193,29 +2274,26 @@ function ViewerLayout({
             )}
             */}
 
-            {/* Case Notes button (SCREENING only). Like the BI-RADS answer, a faculty only sees it
-                after pressing "Add Answer" (edit mode); students see it read-only. Just viewing a
-                case (no Add Answer) hides it. */}
-            {currentViewType === 'screening' &&
-              ((userType === 'faculty' && isAddAnswerClicked) || userType === 'student') && (
-              <Button
-                variant="ghost"
-                onClick={() => setShowCaseNotesModal(true)}
-                className="inline-flex h-auto gap-2 rounded-lg bg-[#232323] py-2 px-4 font-medium text-white hover:bg-[#2e2e2e] disabled:opacity-50"
-                title="Case Notes"
-              >
-                <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none">
-                  <path
-                    d="M4 6H20M4 12H20M4 18H14"
-                    stroke="white"
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-                <span className="text-sm">Notes</span>
-              </Button>
-            )}
+            {/* Case Notes button — shown for ALL modalities and both view types (screening + diagnostic),
+                exactly like the Report. Editable for admin/master + case-set faculty; read-only for
+                students + preview (enforced on the <ReportModal> mount and by the backend on save). */}
+            <Button
+              variant="ghost"
+              onClick={() => setShowCaseNotesModal(true)}
+              className="inline-flex h-auto gap-2 rounded-lg bg-[#232323] py-2 px-4 font-medium text-white hover:bg-[#2e2e2e] disabled:opacity-50"
+              title="Case Notes"
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none">
+                <path
+                  d="M4 6H20M4 12H20M4 18H14"
+                  stroke="white"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <span className="text-sm">Notes</span>
+            </Button>
           </div>
 
           {/* //Center Section - Main Toolbar
@@ -2909,19 +2987,23 @@ function ViewerLayout({
       />
       */}
 
-      {/* Case Notes modal (screening). Reuses the CaseHistoryModal shell with a different title. */}
-      <CaseHistoryModal
+      {/* Case Notes modal (all cases). Uses the SAME rich-text editor as the Report (ReportModal),
+          so a note is authored and rendered exactly like a report — editable for admin/master faculty
+          and case-set faculty (per readOnly), read-only (formatted HTML) for students + preview. */}
+      <ReportModal
         open={showCaseNotesModal}
         onClose={() => setShowCaseNotesModal(false)}
         title="Case Notes"
-        placeholder="Enter a note for this case..."
+        placeholder="Write the note..."
         emptyText="No note has been added for this case yet."
         initialValue={caseNotesText}
         readOnly={userType === 'student' || isPreview}
+        onImageUpload={userType === 'student' || isPreview ? undefined : uploadRichTextImage('note')}
+        onImageDelete={userType === 'student' || isPreview ? undefined : deleteRichTextImage('note')}
         onSave={
           userType === 'student' || isPreview
             ? undefined
-            : async (value: string) => {
+            : async (value: string, removedImagePaths: string[]) => {
                 setCaseNotesText(value);
                 if (!caseId) {
                   return;
@@ -2934,11 +3016,14 @@ function ViewerLayout({
                         scope: caseSetId ? 'caseset' : 'master',
                         ...(caseSetId ? { case_set_ids: [Number(caseSetId)] } : {}),
                         notes: value,
+                        removed_image_paths: removedImagePaths,
                       })
                     );
                   } else {
                     // Admin-launched viewer: the master note (shared with the master faculty).
-                    await apiCall(() => apiService.patch(`/admin/cases/${caseId}/notes`, { notes: value }));
+                    await apiCall(() =>
+                      apiService.patch(`/admin/cases/${caseId}/notes`, { notes: value, removed_image_paths: removedImagePaths })
+                    );
                   }
                 } catch (error) {
                   console.error('Error saving case note:', error);
@@ -2955,6 +3040,8 @@ function ViewerLayout({
         title="Report"
         initialValue={reportHtml}
         readOnly={!canEditReport}
+        onImageUpload={canEditReport ? uploadRichTextImage('report') : undefined}
+        onImageDelete={canEditReport ? deleteRichTextImage('report') : undefined}
         onSave={canEditReport ? handleSaveReport : undefined}
       />
 
