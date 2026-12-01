@@ -46,6 +46,9 @@ export type MRViewKey =
 
 type AnyObj = Record<string, unknown>;
 
+/** Localizer / scout series are never a pane (see the rule 0 comment below). */
+const EXCLUDE_LOCALIZERS = true;
+
 // A DICOM value may arrive as a scalar, a number array, or a backslash-joined
 // string. Normalise to an UPPERCASE backslash string for token tests.
 const asStr = (v: unknown): string => {
@@ -122,7 +125,7 @@ function planeFromDescToken(desc: string): 'AXIAL' | 'SAGITTAL' | 'CORONAL' | 'U
  * not one of the panes (e.g. T2 FSE, an intermediate dynamic phase, a fat/in-phase
  * Dixon image, or an axial subtraction reformat).
  */
-export function classifyMRDisplaySet(ds: AnyObj | null | undefined): MRViewKey | null {
+function classifyStrict(ds: AnyObj | null | undefined): MRViewKey | null {
   if (!ds) {
     return null;
   }
@@ -157,6 +160,22 @@ export function classifyMRDisplaySet(ds: AnyObj | null | undefined): MRViewKey |
   const plane = descPlane !== 'UNKNOWN' ? descPlane : planeOf(get('ImageOrientationPatient'));
 
   const isEP = scanSeq.includes('EP'); // echo-planar (diffusion)
+
+  // 0) LOCALIZER / SCOUT - never a diagnostic pane.
+  //
+  // A 3-plane scout holds images in DIFFERENT planes in ONE series (measured on
+  // Case015: 4 images with coronal, axial and 2x sagittal orientations). The
+  // CORONAL rule below only looks at images[0], so a scout whose first image is
+  // coronal was filling the Coronal pane - wrong clinically, and Cornerstone then
+  // builds a VOLUME from images lying in three planes: they all project onto the
+  // first image's axis, three land at an identical distance, and the resulting
+  // geometry is degenerate. That is a prime suspect for the CONTEXT_LOST_WEBGL
+  // crashes seen when scrolling the 2x4 stage (the only stage with a Coronal pane).
+  //
+  // REVERT: set EXCLUDE_LOCALIZERS to false.
+  if (EXCLUDE_LOCALIZERS && /LOCALI[SZ]ER|SCOUT|3[- ]PLANE|\bLOC\b/.test(desc)) {
+    return null;
+  }
 
   // 1) ADC map — most specific derived type.
   if (imageType.includes('ADC')) {
@@ -321,4 +340,203 @@ function sagittalSide(ippRaw: unknown, desc: string): MRViewKey | null {
     return x < 0 ? 'SAG_R' : 'SAG_L';
   }
   return null;
+}
+
+/* ===========================================================================
+ * VENDOR-DIALECT FALLBACK TIER                      (added 2026-11-26)
+ *
+ * REVERT NOTE: set all three flags below to `false` and the classifier behaves
+ * EXACTLY as it did before this block existed. To remove it entirely: delete
+ * from this banner to the end of the file, then rename `classifyStrict` back to
+ * `export function classifyMRDisplaySet`. Nothing outside this file changed.
+ *
+ * WHY A SEPARATE TIER, NOT RELAXED RULES
+ * The rules above encode the GE SIGNA Dixon VIBRANT-Flex dialect, which 81 of
+ * the archive's 154 MR studies speak (9.9 of 11 panes filled). Two other
+ * dialects fill far fewer panes:
+ *
+ *   SIEMENS (46 studies, 4.9/11)   t1_fl3d / VIBE:
+ *     - no Dixon WATER ImageType          -> the VIBRANT rule cannot fire
+ *     - ScanningSequence GR, never SE     -> the T1 rule cannot fire
+ *     - NO TemporalPositionIdentifier AT ALL; the dynamic phase lives in the
+ *       description as "_2nd_measurement" (1st..4th; max is 4, not 5)
+ *     - MIPs are ImageType MIP_TRA / MIP_COR, so they carry no SI/RL token
+ *     - descriptions are underscore-joined ("ax_fl3d_dynamic"), which defeats
+ *       the \bAX\b plane token -> plane falls back to geometry (works)
+ *
+ *   OLDER GE (27 studies, 3.1/11)   VIBRANT MultiPhase / SPGR:
+ *     - ORIGINAL\PRIMARY\OTHER + ScanningSequence RM, no Dixon WATER
+ *     - phases are named "Ph1/Ax VIBRANT Multi Dynamic" (only Ph1 and Ph2
+ *       exist, so VIBRANT5 is genuinely absent, not misclassified)
+ *
+ * These rules run ONLY on display sets `classifyStrict` returns null for, so a
+ * series that resolves today KEEPS ITS EXACT KEY — by construction, not by
+ * testing. Every rule additionally excludes the tag shapes the strict rules own
+ * (Dixon WATER, spin-echo, directionless MIP), so the strict dialect's
+ * deliberate nulls (WATER Ph1/Ph3/Ph4, Ax T2 FSE, SUB n) stay null.
+ *
+ * The one residual effect: a newly-classified series can now COMPETE for a pane
+ * via the MRInstanceCount tie-break, so an already-filled pane may show a
+ * different series. Measured per-study against the pre-change baseline.
+ * =========================================================================== */
+
+/** MIP_TRA -> MIP_SI pane, MIP_COR -> MIP_RL pane (Siemens emits exactly these two). */
+const RELAX_MIP_ORIENTATION = true;
+/** Non-Dixon multi-phase dynamics -> VIBRANT2 / VIBRANT5 panes (Siemens + older GE). */
+const RELAX_DYNAMIC_PHASE = true;
+/** Gradient-echo pre-contrast axial -> T1 pane (Siemens fl3d, older GE SPGR/VIBRANT non-fs). */
+const RELAX_T1_SEQUENCE = true;
+
+/**
+ * Dynamic phase number from a vendor-neutral description token:
+ *   "Ph2/Ax VIBRANT Multi Dynamic"      -> 2   (older GE)
+ *   "t1_fl3d_tra_fs+c_2nd_measurement"  -> 2   (Siemens, underscore or space)
+ * Returns NaN when the description names no phase.
+ */
+function phaseFromAnyDescToken(desc: string): number {
+  const ord = desc.match(/([0-9]+)\s*(?:ST|ND|RD|TH)[_ ]*MEASUREMENT/);
+  if (ord) {
+    return Number(ord[1]);
+  }
+  return phaseFromDesc(desc);
+}
+
+/**
+ * Second-pass classification for the Siemens and older-GE dialects. Called ONLY
+ * when `classifyStrict` returned null, so it can never override a working key.
+ */
+function classifyRelaxed(ds: AnyObj): MRViewKey | null {
+  const src = tagSource(ds);
+  const get = (k: string): unknown => src[k] ?? (ds as AnyObj)[k];
+
+  // Rule 0 of the strict tier rejects localizers by returning null - which is the
+  // very thing that routes a display set here. Re-apply the guard so a scout can
+  // never slip into a pane through the fallback rules.
+  if (
+    EXCLUDE_LOCALIZERS &&
+    /LOCALI[SZ]ER|SCOUT|3[- ]PLANE|\bLOC\b/.test(
+      asStr((ds as AnyObj).SeriesDescription ?? get('SeriesDescription'))
+    )
+  ) {
+    return null;
+  }
+
+  const imageType = asStr(get('ImageType'));
+  const scanSeq = asStr(get('ScanningSequence'));
+  const te = num(get('EchoTime'));
+  const desc = asStr((ds as AnyObj).SeriesDescription ?? get('SeriesDescription'));
+
+  // Never second-guess the strict dialect: anything Dixon/WATER, diffusion or
+  // spin-echo is already owned by a rule above (including its deliberate nulls).
+  if (imageType.includes('WATER') || imageType.includes('DIXON')) {
+    return null;
+  }
+  if (imageType.includes('ADC') || imageType.includes('DIFFUSION')) {
+    return null;
+  }
+
+  // --- A) MIP by ImageType orientation token (Siemens has no SI/RL in the desc).
+  // Only these two explicit tokens qualify; a directionless GE "PJN\MIP" still
+  // returns null exactly as before, rather than guessing a projection.
+  if (RELAX_MIP_ORIENTATION) {
+    if (imageType.includes('MIP_TRA')) {
+      return 'MIP_SI'; // transverse projection -> the S-I MIP pane
+    }
+    if (imageType.includes('MIP_COR')) {
+      return 'MIP_RL'; // coronal projection -> the second MIP pane
+    }
+  }
+  if (imageType.includes('MIP') || imageType.includes('PJN')) {
+    return null; // any other MIP: leave the pane empty, as before
+  }
+
+  const isEP = scanSeq.includes('EP');
+  const isGradient = scanSeq.includes('GR') || scanSeq.includes('RM');
+  if (isEP || !isGradient) {
+    return null; // spin-echo (T2 TSE / FSE) and diffusion stay with the strict rules
+  }
+
+  const descPlane = planeFromDescToken(desc);
+  const plane = descPlane !== 'UNKNOWN' ? descPlane : planeOf(get('ImageOrientationPatient'));
+  if (plane !== 'AXIAL') {
+    return null; // sagittal/coronal already resolve in the strict tier
+  }
+
+  // Subtractions are labelled elsewhere and are not panes on either dialect.
+  const isSubtraction =
+    imageType.includes('SUBTRACTION') || imageType.includes('MOCO') || /\bSUB\b|_SUB\b/.test(desc);
+  if (isSubtraction) {
+    return null;
+  }
+
+  const phase = phaseFromAnyDescToken(desc);
+
+  // --- B) Post-contrast dynamic phase -> the VIBRANT panes.
+  if (RELAX_DYNAMIC_PHASE && Number.isFinite(phase)) {
+    if (phase === 2) {
+      return 'VIBRANT2';
+    }
+    // The LATE pane. Siemens tops out at the 4th measurement and older GE at
+    // Ph2, so >= 4 is "last available" without needing study-wide context.
+    if (phase >= 4) {
+      return 'VIBRANT5';
+    }
+    return null; // phase 1 / 3 are not panes, same as the strict Dixon tier
+  }
+
+  // --- C) Pre-contrast gradient-echo T1.
+  //
+  // A POSITIVE gate, not a blacklist: the series must NAME a T1-weighted
+  // gradient sequence. Without it the rule swept up localizers, calibration
+  // scans, "Ax T2 MERGE" and all-phase dynamic containers ("Ax DCE", which
+  // carries every phase in one 352-image series) and put them in the T1 pane.
+  if (RELAX_T1_SEQUENCE) {
+    if (!imageType.includes('ORIGINAL')) {
+      return null;
+    }
+    const namesT1Sequence = /T1|VIBE|VIBRANT|SPGR|FL3D|LAVA/.test(desc);
+    if (!namesT1Sequence) {
+      return null;
+    }
+    // "+C" / POST mark post-contrast or post-procedure acquisitions.
+    if (desc.includes('+C') || /\bPOST\b|POST[- _]/.test(desc)) {
+      return null;
+    }
+    // Dynamic series and phase-combination reformats are not the T1 pane: these
+    // studies carry a dedicated anatomical T1 that the strict tier resolves, and
+    // a dynamic usually has MORE slices, so it would win the MRInstanceCount
+    // tie-break and displace the correct series (measured: 17 studies).
+    if (/DYNAMIC|MULTIPHASE|MULTI DYNAMIC|DCE|TWIST/.test(desc)) {
+      return null;
+    }
+    // "…_1+2", "…_2-5", "…15PH", "…_3rd" - a phase index, not a T1.
+    if (/[0-9]\s*[+-]\s*[0-9]|[0-9]+\s*PH\b|[0-9]+PH[_ ]|[0-9]+(?:ST|ND|RD|TH)\b/.test(desc)) {
+      return null;
+    }
+    if (Number.isFinite(te) && te < 30) {
+      return 'T1';
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Classify one MR display set into a faculty view key, or null when it is not a
+ * pane. Strict GE-Dixon rules first; the vendor-dialect fallback tier only sees
+ * display sets those rules reject.
+ */
+export function classifyMRDisplaySet(ds: AnyObj | null | undefined): MRViewKey | null {
+  if (!ds) {
+    return null;
+  }
+  const strict = classifyStrict(ds);
+  if (strict) {
+    return strict;
+  }
+  const modality = String((ds as AnyObj).Modality ?? '').toUpperCase();
+  if (modality && modality !== 'MR' && modality !== 'MRI') {
+    return null;
+  }
+  return classifyRelaxed(ds);
 }
